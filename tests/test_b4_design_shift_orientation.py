@@ -94,6 +94,46 @@ def test_design_specific_contrast_is_antisymmetric() -> None:
         assert se_rev == pytest.approx(se_ab, abs=1e-9), (a, b)
 
 
+def test_mcmc_log_posterior_does_not_depend_on_baseline_arm() -> None:
+    """BayesianNMAMCMCSampler used tau2 * I on a study's contrasts (no tau2/2 off-diagonal).
+
+    One 3-arm study (A, B, C), same arm data and the same parameters, written with
+    baseline A and with baseline B. The two contrast vectors are a unimodular linear
+    map of each other, so the log posterior must be identical.
+    """
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from bias_nma_adv.bayesian import BayesianNMAMCMCSampler
+
+    mean = {"A": 1.0, "B": 1.6, "C": 2.3}
+    var = {"A": 0.01, "B": 0.02, "C": 0.015}
+
+    def contrasts(base: str):
+        others = [t for t in ("A", "B", "C") if t != base]
+        y = np.array([mean[t] - mean[base] for t in others])
+        v = np.full((2, 2), var[base]) + np.diag([var[t] for t in others])
+        x = np.zeros((2, 2))  # columns: trt_B, trt_C (reference A)
+        for i, t in enumerate(others):
+            for trt, sign in ((t, 1.0), (base, -1.0)):
+                if trt != "A":
+                    x[i, ("B", "C").index(trt)] += sign
+        return y, x, v
+
+    sampler = BayesianNMAMCMCSampler()
+    beta = np.array([0.5, 1.2])
+    taus = np.array([0.4])
+    block = [SimpleNamespace(y=np.zeros(2), design="rct")]
+    p = np.zeros((2, 2))
+    mu = np.zeros(2)
+    lp = {}
+    for base in ("A", "B"):
+        y, x, v = contrasts(base)
+        lp[base] = sampler._log_posterior(beta, taus, y, x, v, block, {"rct": 0}, p, mu)  # noqa: SLF001
+    assert lp["B"] == pytest.approx(lp["A"], abs=1e-10)
+
+
 @pytest.mark.parametrize("random_effects", [False, True])
 def test_design_shift_does_not_depend_on_arm_labels(random_effects: bool) -> None:
     a, b = fit(False, random_effects), fit(True, random_effects)
