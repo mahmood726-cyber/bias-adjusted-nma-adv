@@ -32,12 +32,12 @@ FLAT = 1e6  # bias prior sd standing in for the flat prior used by the R referen
 LABELS = ["original_arm_ids", "reversed_arm_ids"]
 
 
-def build(reverse: bool) -> EvidenceDataset:
+def build(reverse: bool, all_rct: bool = False) -> EvidenceDataset:
     d = EvidenceDataset()
     rows = REF["continuous_arms"]
     for sid in sorted({r["study"] for r in rows}):
         study_rows = [r for r in rows if r["study"] == sid]
-        d.add_study(sid, study_rows[0]["design"])
+        d.add_study(sid, "rct" if all_rct else study_rows[0]["design"])
         ordered = sorted(r["arm_id"] for r in study_rows)
         relabel = dict(zip(ordered, reversed(ordered))) if reverse else {}
         for r in study_rows:
@@ -92,6 +92,29 @@ def test_design_specific_contrast_is_antisymmetric() -> None:
         rev, se_rev, _, _ = res.contrast(b, a, design="nrs")
         assert rev == pytest.approx(-ab, abs=1e-9), (a, b)
         assert se_rev == pytest.approx(se_ab, abs=1e-9), (a, b)
+
+
+def test_kenward_roger_ses_do_not_depend_on_baseline_arm() -> None:
+    """The Kenward-Roger-style SE correction differentiated M = V + tau2 * I.
+
+    M carries the tau2/2 multi-arm block, so dM/dtau2 is that block, not the identity.
+    With every study an RCT there is no design shift: only the random-effects part
+    can move the SEs when the baseline arm changes.
+    """
+    pooler = AdvancedBiasAdjustedNMAPooler(
+        hksj=False, down_weight=False, random_effects=True, exact_binomial=False
+    )
+    a = pooler.fit(build(False, all_rct=True), "o", "A", reference_design="rct", bias_prior_sd=FLAT)
+    b = pooler.fit(build(True, all_rct=True), "o", "A", reference_design="rct", bias_prior_sd=FLAT)
+    ref = REF["core_reml_metafor"]
+    assert a.taus["rct"] == pytest.approx(ref["tau"], abs=1e-4)
+    assert b.taus["rct"] == pytest.approx(ref["tau"], abs=1e-4)
+    for t in ("B", "C"):
+        assert a.treatment_effects[t] == pytest.approx(ref["effects"][t], abs=1e-4)
+        assert b.treatment_effects[t] == pytest.approx(a.treatment_effects[t], abs=1e-6)
+        assert b.treatment_ses[t] == pytest.approx(a.treatment_ses[t], abs=1e-6)
+        # the correction may only widen the REML model-based SE
+        assert a.treatment_ses[t] >= ref["ses"][t] - 1e-6
 
 
 def test_mcmc_log_posterior_does_not_depend_on_baseline_arm() -> None:
