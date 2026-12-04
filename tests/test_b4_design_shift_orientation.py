@@ -77,6 +77,23 @@ def test_random_effects_design_shift_matches_r_reml(reverse: bool) -> None:
         assert res.treatment_effects[t] == pytest.approx(ref["effects"][t], abs=1e-4)
 
 
+def test_design_specific_contrast_is_antisymmetric() -> None:
+    """contrast(a, b, design=d) must equal -contrast(b, a, design=d).
+
+    The fitted shift is carried by the higher-sorted treatment of a study, so in a
+    two-arm study of design d the shift enters B - A with +1 and A - B with -1.
+    """
+    res = fit(False, random_effects=False)
+    ref = REF["bias_fe_flat_metafor"]
+    ba = res.contrast("B", "A", design="nrs")[0]
+    assert ba == pytest.approx(ref["effects"]["B"] + ref["shift_nrs"], abs=1e-6)
+    for a, b in (("B", "A"), ("C", "A"), ("C", "B")):
+        ab, se_ab, _, _ = res.contrast(a, b, design="nrs")
+        rev, se_rev, _, _ = res.contrast(b, a, design="nrs")
+        assert rev == pytest.approx(-ab, abs=1e-9), (a, b)
+        assert se_rev == pytest.approx(se_ab, abs=1e-9), (a, b)
+
+
 @pytest.mark.parametrize("random_effects", [False, True])
 def test_design_shift_does_not_depend_on_arm_labels(random_effects: bool) -> None:
     a, b = fit(False, random_effects), fit(True, random_effects)
