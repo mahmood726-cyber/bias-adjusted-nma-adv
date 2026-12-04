@@ -94,12 +94,19 @@ class AdvancedNMAFitResult:
         self._set_param_coeff(coeff, f"trt_{treatment_a}", 1.0)
         self._set_param_coeff(coeff, f"trt_{treatment_b}", -1.0)
 
-        # 2. Study-specific bias
+        # 2. Study-specific bias. The shift is oriented by treatment, as in the fitted
+        # design matrix: in a two-arm study comparing a and b the lowest-sorted
+        # treatment carries no shift, so it enters a - b with +1 when a is the
+        # higher-sorted treatment and -1 when b is. contrast(a, b) is then exactly
+        # -contrast(b, a). (In a 3+-arm study the fit gives a contrast between two
+        # non-control arms no shift; this pairwise helper does not know the study's
+        # other arms and uses the two-arm convention.)
+        bias_sign = 0.0 if treatment_a == treatment_b else (1.0 if treatment_a > treatment_b else -1.0)
         if study_id is not None:
-            self._set_param_coeff(coeff, f"bias_study_{study_id}", 1.0)
+            self._set_param_coeff(coeff, f"bias_study_{study_id}", bias_sign)
         elif design != self.reference_design:
             # Fallback to design bias
-            self._set_param_coeff(coeff, f"bias_{design}", 1.0)
+            self._set_param_coeff(coeff, f"bias_{design}", bias_sign)
 
         # 3. Covariate interactions
         for cov_name, val in covariates.items():
@@ -109,7 +116,7 @@ class AdvancedNMAFitResult:
 
             # Design-by-covariate interaction (only relevant if not study-specific)
             if study_id is None and design != self.reference_design:
-                self._set_param_coeff(coeff, f"bias_{design}_x_{cov_name}", val)
+                self._set_param_coeff(coeff, f"bias_{design}_x_{cov_name}", bias_sign * val)
 
         return coeff
 
@@ -545,14 +552,19 @@ class AdvancedBiasAdjustedNMAPooler:
                 try:
                     m_inv = np.linalg.inv(m)
                     n_designs = len(unique_designs)
+                    # d_matrices[g] = dM / d(tau2_g). M carries the multi-arm block
+                    # (tau2/2) * (I + J) per study, so the derivative is that block with
+                    # tau2 = 1 -- not the identity. The identity made the corrected SEs
+                    # depend on which arm is the baseline of a multi-arm study. For
+                    # two-arm studies the block is [[1]] and nothing changes.
                     d_matrices = []
                     for g in range(n_designs):
-                        d_g = np.zeros(tot_size, dtype=float)
+                        d_g = np.zeros((tot_size, tot_size), dtype=float)
                         c = 0
                         for block in blocks:
                             size = block.y.shape[0]
                             if design_to_idx[block.design] == g:
-                                d_g[c : c + size] = 1.0
+                                d_g[c : c + size, c : c + size] = _random_effects_block(size, 1.0)
                             c += size
                         d_matrices.append(d_g)
 
@@ -560,17 +572,19 @@ class AdvancedBiasAdjustedNMAPooler:
                     fisher_info = np.zeros((n_designs, n_designs))
                     for g in range(n_designs):
                         for h in range(n_designs):
-                            val = 0.5 * np.sum((proj ** 2) * np.outer(d_matrices[h], d_matrices[g]))
+                            val = 0.5 * float(
+                                np.trace(proj @ d_matrices[g] @ proj @ d_matrices[h])
+                            )
                             fisher_info[g, h] = val
 
                     cov_taus = np.linalg.pinv(fisher_info)
                     cov_correction = np.zeros_like(cov)
 
                     for g in range(n_designs):
-                        m_inv_dg_m_inv = (m_inv * d_matrices[g]) @ m_inv
+                        m_inv_dg_m_inv = m_inv @ d_matrices[g] @ m_inv
                         d_phi_g = cov @ (x.T @ m_inv_dg_m_inv @ x) @ cov
                         for h in range(n_designs):
-                            m_inv_dh_m_inv = (m_inv * d_matrices[h]) @ m_inv
+                            m_inv_dh_m_inv = m_inv @ d_matrices[h] @ m_inv
                             d_phi_h = cov @ (x.T @ m_inv_dh_m_inv @ x) @ cov
                             cov_correction += cov_taus[g, h] * (d_phi_g @ np.linalg.pinv(cov) @ d_phi_h)
 
@@ -1105,7 +1119,12 @@ class AdvancedBiasAdjustedNMAPooler:
             n_contrasts = len(block.y)
             x_block = np.zeros((n_contrasts, len(param_names)), dtype=float)
 
+            # Design shift is oriented by treatment, never by arm label: the lowest-sorted
+            # treatment in the study carries no shift, every other arm carries it.
+            control_treatment = min(set(block.trt_plus) | set(block.trt_minus))
+
             for row_idx, (trt_plus, trt_minus) in enumerate(zip(block.trt_plus, block.trt_minus)):
+                bias_sign = float(trt_plus != control_treatment) - float(trt_minus != control_treatment)
                 # A. Treatment Main Effects
                 if trt_plus != reference_treatment:
                     x_block[row_idx, param_to_idx[f"trt_{trt_plus}"]] += 1.0
@@ -1117,11 +1136,11 @@ class AdvancedBiasAdjustedNMAPooler:
                     if study_specific_bias:
                         bias_name = f"bias_study_{block.study_id}"
                         if bias_name in param_to_idx:
-                            x_block[row_idx, param_to_idx[bias_name]] += 1.0
+                            x_block[row_idx, param_to_idx[bias_name]] += bias_sign
                     else:
                         bias_name = f"bias_{block.design}"
                         if bias_name in param_to_idx:
-                            x_block[row_idx, param_to_idx[bias_name]] += 1.0
+                            x_block[row_idx, param_to_idx[bias_name]] += bias_sign
 
                 # C. Covariate Interactions
                 for cov in cov_names:
@@ -1141,7 +1160,7 @@ class AdvancedBiasAdjustedNMAPooler:
                     if not study_specific_bias and block.design != reference_design:
                         bias_cov_name = f"bias_{block.design}_x_{cov}"
                         if bias_cov_name in param_to_idx:
-                            x_block[row_idx, param_to_idx[bias_cov_name]] += cov_val
+                            x_block[row_idx, param_to_idx[bias_cov_name]] += bias_sign * cov_val
 
             x_parts.append(x_block)
 

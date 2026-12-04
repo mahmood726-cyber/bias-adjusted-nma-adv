@@ -6,6 +6,8 @@ import math
 from dataclasses import dataclass, field
 import numpy as np
 
+from bias_nma_adv.model import _random_effects_block
+
 @dataclass
 class BayesianMCMCFitResult:
     parameter_names: tuple[str, ...]
@@ -218,7 +220,10 @@ class BayesianNMAMCMCSampler:
             size = block.y.shape[0]
             d_idx = design_to_idx.get(block.design, 0)
             tau = taus[d_idx]
-            m[cursor : cursor + size, cursor : cursor + size] += np.eye(size, dtype=float) * (tau * tau)
+            # tau2 on the diagonal and tau2/2 between contrasts of one multi-arm study
+            # (shared baseline arm), as in model.py; tau2 * I made the posterior depend
+            # on which arm is the baseline.
+            m[cursor : cursor + size, cursor : cursor + size] += _random_effects_block(size, tau * tau)
             cursor += size
 
         try:
