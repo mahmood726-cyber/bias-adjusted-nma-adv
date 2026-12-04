@@ -780,32 +780,50 @@ def test_multi_arm_tau2_offdiagonal_changes_an_end_to_end_fit():
     disagreement. Values are EVENT COUNTS (the engine reads outcome value as
     events, not a proportion).
     """
-    dataset = EvidenceDataset()
-    for sid, (pl, da, db) in {
-        "S1": (250, 100, 150),
-        "S2": (250, 240, 120),
-        "S3": (250, 90, 230),
-    }.items():
-        dataset.add_study(sid, "rct")
-        for suffix, treatment, events in (
-            ("p", "Placebo", pl), ("a", "DrugA", da), ("b", "DrugB", db)
-        ):
-            dataset.add_arm(sid, f"{sid}{suffix}", treatment, 500)
-            dataset.add_outcome_ad(sid, f"{sid}{suffix}", "o1", "binary", float(events))
+    def build(placebo_first: bool) -> EvidenceDataset:
+        dataset = EvidenceDataset()
+        for sid, (pl, da, db) in {
+            "S1": (250, 100, 150),
+            "S2": (250, 240, 120),
+            "S3": (250, 90, 230),
+        }.items():
+            dataset.add_study(sid, "rct")
+            for suffix, treatment, events in (
+                ("p", "Placebo", pl), ("a", "DrugA", da), ("b", "DrugB", db)
+            ):
+                # Original ids sort DrugA's arm first (it is the baseline); the
+                # relabelled ids make Placebo the baseline. Same data either way.
+                arm = ((("0" if suffix == "p" else "1") + suffix) if placebo_first else suffix)
+                dataset.add_arm(sid, f"{sid}{arm}", treatment, 500)
+                dataset.add_outcome_ad(sid, f"{sid}{arm}", "o1", "binary", float(events))
+        return dataset
 
-    fit = AdvancedBiasAdjustedNMAPooler(hksj=False, exact_binomial=False).fit(
-        dataset, "o1", reference_treatment="Placebo"
-    )
+    fits = [
+        AdvancedBiasAdjustedNMAPooler(hksj=False, exact_binomial=False).fit(
+            build(placebo_first), "o1", reference_treatment="Placebo"
+        )
+        for placebo_first in (False, True)
+    ]
 
-    tau = list(fit.taus.values())[0]
-    # Data-dependent tau2, well off the optimizer's lower boundary.
-    assert tau**2 == pytest.approx(0.785630340008, abs=1e-6)
-    assert tau > 1e-3
+    for fit in fits:
+        tau = list(fit.taus.values())[0]
+        # Data-dependent tau2, well off the optimizer's lower boundary.
+        assert tau**2 == pytest.approx(0.785630340008, abs=1e-6)
+        assert tau > 1e-3
 
-    _, se_a, _, _ = fit.contrast("DrugA", "Placebo")
-    _, se_b, _, _ = fit.contrast("DrugB", "Placebo")
-    assert se_a == pytest.approx(0.5905066699, abs=1e-6)
-    assert se_b == pytest.approx(0.7133467728, abs=1e-6)
+    ses = [
+        (fit.contrast("DrugA", "Placebo")[1], fit.contrast("DrugB", "Placebo")[1])
+        for fit in fits
+    ]
+    # Requirement: the SEs (after the Kenward-Roger-style correction) must not depend
+    # on which arm is the baseline. This used to pin se_a=0.5905066699 and
+    # se_b=0.7133467728, values produced while the correction differentiated M as
+    # V + tau2 * I: with Placebo as the baseline the same code gave se_a=0.590679,
+    # se_b=0.590315, so the pinned se_b was an artefact of DrugA's arm sorting first.
+    # With dM/dtau2 = the tau2/2 block both labellings give se_a=0.634393, se_b=0.634150.
+    (se_a, se_b), (se_a_rel, se_b_rel) = ses
+    assert se_a_rel == pytest.approx(se_a, abs=1e-9)
+    assert se_b_rel == pytest.approx(se_b, abs=1e-9)
 
     # Recorded for contrast: the diagonal-only defect gives tau2=1.042895,
     # se_a=0.728928, se_b=1.029143 on this same fixture -- i.e. it inflates
